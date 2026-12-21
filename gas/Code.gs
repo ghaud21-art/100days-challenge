@@ -9,7 +9,9 @@
  */
 
 var MILESTONES = [1, 7, 21, 66, 100];
-var GEMINI_MODEL = 'gemini-2.5-flash';
+// 앞의 모델이 404(종료)/429/5xx 로 실패하면 다음 모델로 자동 재시도한다.
+// Google이 모델을 폐지하면 이 목록 맨 앞만 최신 모델명으로 바꿔주면 된다.
+var GEMINI_MODELS = ['gemini-3.8-flash', 'gemini-3.5-flash'];
 
 // "오늘의 생각할 거리"는 업로드한 챌린지 카드(미션)와 별개로, 이 고정된 100개
 // 질문 목록(2026. 100 Q&A Countdown)을 Day 순서대로 사용한다.
@@ -150,6 +152,7 @@ function route_(action, p) {
     case 'getToday': return withAuth_(p, apiGetToday_);
     case 'submitAnswer': return withAuth_(p, apiSubmitAnswer_);
     case 'getLetters': return withAuth_(p, apiGetLetters_);
+    case 'generateLetter': return withAuth_(p, apiGenerateLetter_);
     case 'getProgress': return withAuth_(p, apiGetProgress_);
     default: return { ok: false, error: '알 수 없는 요청입니다.' };
   }
@@ -227,10 +230,16 @@ function todayStr_() {
   return Utilities.formatDate(new Date(), Session.getScriptTimeZone() || 'Asia/Seoul', 'yyyy-MM-dd');
 }
 
+function normalizeDateStr_(v) {
+  // 시트가 날짜를 '2026. 10. 19' 같은 표시 형식으로 돌려줘도 'yyyy-MM-dd'로 맞춘다.
+  var m = String(v).match(/(\d{4})\D+(\d{1,2})\D+(\d{1,2})/);
+  if (!m) return String(v);
+  return m[1] + '-' + ('0' + m[2]).slice(-2) + '-' + ('0' + m[3]).slice(-2);
+}
+
 function dayIndexFromStart_(startDate) {
   // startDate: 'yyyy-MM-dd' → 오늘이 Day 몇인지 (시작일 = Day 1)
-  var tz = Session.getScriptTimeZone() || 'Asia/Seoul';
-  var start = new Date(startDate + 'T00:00:00');
+  var start = new Date(normalizeDateStr_(startDate) + 'T00:00:00');
   var today = new Date(todayStr_() + 'T00:00:00');
   var diffDays = Math.round((today - start) / 86400000);
   return diffDays + 1;
@@ -320,25 +329,35 @@ function geminiApiKey_() {
 }
 
 function callGemini_(parts, generationConfig) {
-  var url = 'https://generativelanguage.googleapis.com/v1beta/models/' + GEMINI_MODEL + ':generateContent?key=' + geminiApiKey_();
-  var payload = {
+  var payload = JSON.stringify({
     contents: [{ role: 'user', parts: parts }],
     generationConfig: generationConfig || {}
-  };
-  var res = UrlFetchApp.fetch(url, {
-    method: 'post',
-    contentType: 'application/json',
-    payload: JSON.stringify(payload),
-    muteHttpExceptions: true
   });
-  var code = res.getResponseCode();
-  var text = res.getContentText();
-  if (code < 200 || code >= 300) throw new Error('Gemini API 오류(' + code + '): ' + text);
-  var data = JSON.parse(text);
-  var cand = data.candidates && data.candidates[0];
-  var out = cand && cand.content && cand.content.parts && cand.content.parts.map(function (pt) { return pt.text || ''; }).join('') || '';
-  if (!out) throw new Error('Gemini 응답이 비어 있습니다.');
-  return out;
+  var lastErr = '';
+  for (var i = 0; i < GEMINI_MODELS.length; i++) {
+    var url = 'https://generativelanguage.googleapis.com/v1beta/models/' + GEMINI_MODELS[i] + ':generateContent?key=' + geminiApiKey_();
+    var res = UrlFetchApp.fetch(url, {
+      method: 'post',
+      contentType: 'application/json',
+      payload: payload,
+      muteHttpExceptions: true
+    });
+    var code = res.getResponseCode();
+    var text = res.getContentText();
+    if (code >= 200 && code < 300) {
+      var data = JSON.parse(text);
+      var cand = data.candidates && data.candidates[0];
+      var out = cand && cand.content && cand.content.parts && cand.content.parts.map(function (pt) { return pt.text || ''; }).join('') || '';
+      if (out) return out;
+      lastErr = GEMINI_MODELS[i] + ': 응답이 비어 있음';
+      continue;
+    }
+    lastErr = GEMINI_MODELS[i] + ' (' + code + '): ' + text.slice(0, 300);
+    console.error('Gemini 호출 실패 → ' + lastErr);
+    // 모델 문제(404)나 일시 장애(429/5xx)일 때만 다음 모델로 넘어간다. 키/요청 오류(400/401/403)는 즉시 중단.
+    if (code !== 404 && code !== 429 && code < 500) break;
+  }
+  throw new Error('Gemini API 오류 - ' + lastErr);
 }
 
 function callGeminiJSON_(parts, schema) {
@@ -477,11 +496,19 @@ function apiSubmitAnswer_(p, userRow) {
   }
   if (!found) return { ok: false, error: '오늘의 질문을 먼저 불러와 주세요.' };
 
+  // 답변은 이미 저장됐다. 편지 생성이 실패해도 답변 저장 결과는 성공으로 돌려주고,
+  // 편지는 편지함의 "편지 받기" 버튼(generateLetter)으로 다시 받을 수 있게 한다.
   var letter = null;
+  var letterError = '';
   if (MILESTONES.indexOf(day) !== -1) {
-    letter = generateAndSaveLetter_(userId, day, userRow);
+    try {
+      letter = ensureLetter_(userId, day, userRow);
+    } catch (err) {
+      letterError = String(err);
+      console.error('이정표 편지 생성 실패 (Day ' + day + '): ' + letterError);
+    }
   }
-  return { ok: true, letterGenerated: !!letter, letter: letter };
+  return { ok: true, letterGenerated: !!letter, letter: letter, letterError: letterError };
 }
 
 /* ============================ 이정표 편지 ============================ */
@@ -513,6 +540,47 @@ function generateAndSaveLetter_(userId, day, userRow) {
   var s = sh_('편지');
   s.appendRow([userId, day, text, nowStr_()]);
   return { day: day, text: text, createdAt: nowStr_() };
+}
+
+// 이미 편지가 있으면 그대로 돌려주고, 없을 때만 새로 만든다. (중복 생성 방지: 스크립트 락)
+function ensureLetter_(userId, day, userRow) {
+  var lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    var existing = readRows_('편지').filter(function (l) {
+      return l['사용자ID'] === userId && Number(l['Day']) === day && l['편지내용'];
+    });
+    if (existing.length) {
+      var e = existing[existing.length - 1];
+      return { day: day, text: e['편지내용'], createdAt: e['생성시각'] };
+    }
+    return generateAndSaveLetter_(userId, day, userRow);
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+// 편지함에서 "편지 받기"를 눌렀을 때: 이정표 일차가 도래했는데 편지가 없는 경우에 생성한다.
+function apiGenerateLetter_(p, userRow) {
+  var day = Number(p.day);
+  if (MILESTONES.indexOf(day) === -1) return { ok: false, error: '이정표 일차가 아닙니다.' };
+  if (!userRow['시작일']) return { ok: false, error: '아직 챌린지를 설정하지 않았습니다.' };
+  var currentDay = dayIndexFromStart_(userRow['시작일']);
+  if (day > currentDay) return { ok: false, error: 'Day ' + day + '이 되면 열려요.' };
+
+  var userId = userRow['사용자ID'];
+  var hasAnswer = readRows_('답변').some(function (a) {
+    return a['사용자ID'] === userId && a['답변'] && Number(a['Day']) <= day;
+  });
+  if (!hasAnswer) return { ok: false, error: '편지를 쓰려면 먼저 기록이 한 개 이상 필요해요.' };
+
+  try {
+    var letter = ensureLetter_(userId, day, userRow);
+    return { ok: true, letter: letter };
+  } catch (err) {
+    console.error('편지 재생성 실패 (Day ' + day + '): ' + err);
+    return { ok: false, error: '편지를 만들지 못했어요. 잠시 후 다시 시도해 주세요.' };
+  }
 }
 
 function apiGetLetters_(p, userRow) {

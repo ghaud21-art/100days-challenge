@@ -255,3 +255,14 @@ textarea:focus { border-color: var(--sage); }
   body { background: var(--sage-lighter); }
   #app { background: var(--paper); box-shadow: 0 0 60px rgba(0,0,0,.06); min-height: 100vh; }
 }
+
+/* 일차가 도래했는데 편지가 아직 없을 때 보이는 "편지 받기" 버튼 */
+.letter-get-btn {
+  flex: none;
+  padding: 7px 14px;
+  border-radius: 999px;
+  background: var(--sage);
+  color: #fff;
+  font-size: 13px;
+  font-weight: 600;
+}

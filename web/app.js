@@ -117,6 +117,16 @@ function mockApi(action, p) {
   if (action === 'getLetters') {
     return delay({ ok: true, letters: db.letters[user.userId] || [], milestones: MILESTONES });
   }
+  if (action === 'generateLetter') {
+    db.letters[user.userId] = db.letters[user.userId] || [];
+    let letter = db.letters[user.userId].find(l => l.day === p.day);
+    if (!letter) {
+      letter = { day: p.day, text: `${user.name}에게,\n\nDay ${p.day}까지의 기록을 다시 읽어봤어. 하루하루 적어 온 것만으로도 충분히 멀리 왔어.\n\n2027년의 나로부터`, createdAt: new Date().toISOString() };
+      db.letters[user.userId].push(letter);
+      mockSave_(db);
+    }
+    return delay({ ok: true, letter });
+  }
   if (action === 'getProgress') {
     const answers = db.answers[user.userId] || {};
     const currentDay = user.startDate ? mockDayIndex_(user.startDate) : 0;
@@ -337,6 +347,7 @@ async function enterHome() {
     $('answerInput').value = '';
   }
   window._homeDay = res.day;
+  window._homeIsMilestone = !!res.isMilestone;
 }
 
 $('btnSubmitAnswer').addEventListener('click', async () => {
@@ -349,8 +360,15 @@ $('btnSubmitAnswer').addEventListener('click', async () => {
   $('answerForm').classList.add('hidden');
   $('answerDone').classList.remove('hidden');
   $('answerDoneText').textContent = answer;
-  if (res.letterGenerated) $('letterArrived').classList.remove('hidden');
-  showToast('오늘의 기록이 저장되었어요');
+  if (res.letterGenerated) {
+    $('letterArrived').classList.remove('hidden');
+    showToast('오늘의 기록이 저장되었어요');
+  } else if (window._homeIsMilestone) {
+    // 답변은 저장됐지만 편지 생성만 실패한 경우: 편지함에서 다시 받을 수 있다고 알려준다.
+    showToast('기록은 저장됐어요. 편지는 편지함에서 "편지 받기"로 받을 수 있어요');
+  } else {
+    showToast('오늘의 기록이 저장되었어요');
+  }
 });
 
 $('btnGoLetter').addEventListener('click', () => navigate('letters'));
@@ -371,16 +389,36 @@ async function enterLetters() {
   MILESTONES.forEach(day => {
     const letter = byDay[day];
     const unlocked = day <= currentDay;
+    const canOpen = unlocked && !!letter;
+    // 일차는 도래했는데 편지가 아직 없는 경우(생성 실패 등): 잠금이 아니라 "편지 받기"로 보여준다.
+    const canRequest = unlocked && !letter;
     const card = document.createElement('div');
-    card.className = 'letter-card' + (unlocked && letter ? '' : ' locked');
+    card.className = 'letter-card' + (canOpen || canRequest ? '' : ' locked');
     card.innerHTML = `
-      <svg class="letter-icon">${unlocked && letter ? '<use href="#ic-mail"/>' : '<use href="#ic-lock"/>'}</svg>
+      <svg class="letter-icon">${canOpen || canRequest ? '<use href="#ic-mail"/>' : '<use href="#ic-lock"/>'}</svg>
       <div class="letter-card-body">
         <p class="letter-card-day">Day ${day}${day === 100 ? ' · 완주' : ''}</p>
-        <p class="letter-card-title">${unlocked && letter ? '2027년의 나로부터' : '아직 열리지 않은 편지'}</p>
-        ${unlocked && letter ? `<p class="letter-card-snippet">${escapeAttr_(letter.text.slice(0, 32))}…</p>` : ''}
-      </div>`;
-    if (unlocked && letter) card.addEventListener('click', () => openLetter(day, letter.text));
+        <p class="letter-card-title">${canOpen ? '2027년의 나로부터' : canRequest ? '편지가 아직 도착하지 않았어요' : '아직 열리지 않은 편지'}</p>
+        ${canOpen ? `<p class="letter-card-snippet">${escapeAttr_(letter.text.slice(0, 32))}…</p>` : ''}
+        ${canRequest ? '<p class="letter-card-snippet">답변을 바탕으로 편지를 다시 만들어 드려요</p>' : ''}
+      </div>
+      ${canRequest ? '<span class="letter-get-btn">편지 받기</span>' : ''}`;
+    if (canOpen) {
+      card.addEventListener('click', () => openLetter(day, letter.text));
+    } else if (canRequest) {
+      card.style.cursor = 'pointer';
+      card.addEventListener('click', async () => {
+        if (card.dataset.busy) return;
+        card.dataset.busy = '1';
+        showLoading('2027년의 나가 편지를 쓰는 중…');
+        const r = await api('generateLetter', { day });
+        hideLoading();
+        delete card.dataset.busy;
+        if (!r.ok) { showToast(r.error || '편지를 받지 못했어요. 잠시 후 다시 시도해 주세요.'); return; }
+        await enterLetters();
+        openLetter(day, r.letter.text);
+      });
+    }
     wrap.appendChild(card);
   });
 }
